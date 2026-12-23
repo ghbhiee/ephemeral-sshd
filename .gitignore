@@ -1,0 +1,5 @@
+dist/
+ephemeral-sshd
+ephemeral-sshd.exe
+*.hostkey
+.DS_Store
