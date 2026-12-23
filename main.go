@@ -32,7 +32,7 @@ import (
 
 var (
 	portFlag         = flag.Int("port", 22222, "TCP port to listen on")
-	safeFlag         = flag.Bool("safe", false, "Safe mode: require y/N confirmation on console for write commands and interactive shells")
+	safeFlag         = flag.Bool("safe", true, "Safe mode (default true): require y/N confirmation on console for dangerous/write commands and interactive shells; use -safe=false to disable")
 	timeoutFlag      = flag.Duration("timeout", 60*time.Second, "Per-command timeout for exec (0 = unlimited)")
 	shellFlag        = flag.String("shell", "powershell", "Shell for exec on Windows: powershell or cmd")
 	showOutputFlag   = flag.Bool("show-output", false, "Also mirror command stdout/stderr preview to host console")
@@ -42,7 +42,7 @@ var (
 )
 
 // Used only when -safe is enabled: read-only commands auto-run, mutating commands prompt y/N.
-var writePattern = regexp.MustCompile(`(?i)\b(Remove-|Stop-|Kill|Restart-|Set-|New-|Add-|Clear-|Rename-|Move-|Copy-|Enable-|Disable-|Install-|Uninstall-|Register-|Unregister-|Start-Process|Invoke-WebRequest|Invoke-RestMethod|taskkill|shutdown|icacls|takeown|reg\s+(add|delete)|sc\s+(config|delete|stop|start)|net\s+(stop|start|user)|del\s|rm\s|rmdir\s|rd\s|mkdir\s|md\s)\b`)
+var writePattern = regexp.MustCompile(`(?i)\b(Remove-|Stop-|Kill|Restart-|Set-|New-|Add-|Clear-|Rename-|Move-|Copy-|Enable-|Disable-|Install-|Uninstall-|Register-|Unregister-|Start-Process|Invoke-WebRequest|Invoke-RestMethod|taskkill|shutdown|icacls|takeown|reg\s+(add|delete)|sc\s+(config|delete|stop|start)|net\s+(stop|start|user)|del|rm|rmdir|rd|mkdir|md|mv|cp|chmod|chown|sudo)\b`)
 var redirectPattern = regexp.MustCompile(`(^|[^12\-])>([^&]|$)`)
 var encCmdPattern = regexp.MustCompile(`(?i)(?:^|\s)-(?:e|ec|enc|encodedcommand)\s+['"]?([A-Za-z0-9+/=]{8,})['"]?`)
 
@@ -523,7 +523,8 @@ func setupUsage() {
 		fmt.Fprintf(os.Stderr, "特性:\n")
 		fmt.Fprintf(os.Stderr, "  • 前台运行、不触碰系统 sshd 服务/原配置/系统密码/用户 ~/.ssh 密钥，Ctrl+C 即停\n")
 		fmt.Fprintf(os.Stderr, "  • 每次启动生成一次性 6 位数字密码；同目录自动复用 hostkey（固定指纹不冲突）\n")
-		fmt.Fprintf(os.Stderr, "  • 默认标准审计模式（实时打印所有连接/命令/SFTP/耗时）；-safe 模式对写操作需按 y 确认\n")
+		fmt.Fprintf(os.Stderr, "  • 默认开启安全模式 + PowerShell -EncodedCommand 自动解码：只读自动放行，危险/写操作需按 y 确认（可用 -safe=false 关闭确认）\n")
+		fmt.Fprintf(os.Stderr, "  • Windows 管理员权限启动时自动检测防火墙，经同意后临时放行并在 Ctrl+C 退出时自动清理\n")
 		fmt.Fprintf(os.Stderr, "  • 支持标准 ssh (exec + ConPTY/PTY 交互)、scp/sftp 文件传输，以及 ADMIN: 屏幕直出\n\n")
 		fmt.Fprintf(os.Stderr, "启动参数:\n")
 		flag.PrintDefaults()
@@ -531,8 +532,8 @@ func setupUsage() {
 		fmt.Fprintf(os.Stderr, "  [放行] %s\n", allow)
 		fmt.Fprintf(os.Stderr, "  [恢复] %s\n\n", remove)
 		fmt.Fprintf(os.Stderr, "示例:\n")
-		fmt.Fprintf(os.Stderr, "  ephemeral-sshd                       # 默认标准审计模式 (端口 22222)\n")
-		fmt.Fprintf(os.Stderr, "  ephemeral-sshd -safe -port 22222     # 安全模式（写操作/交互Shell需按 y 确认）\n")
+		fmt.Fprintf(os.Stderr, "  ephemeral-sshd                       # 默认安全+解码审计模式 (端口 22222)\n")
+		fmt.Fprintf(os.Stderr, "  ephemeral-sshd -safe=false           # 免确认标准审计模式（仍实时解码打印所有操作）\n")
 		fmt.Fprintf(os.Stderr, "  ephemeral-sshd -show-output          # 将命令输出也镜像打印到本机屏幕\n")
 	}
 }
@@ -567,9 +568,9 @@ func main() {
 	}
 
 	ips := getLocalIPs()
-	modeLabel := "标准审计模式（无需确认，全过程实时审计打印）"
-	if *safeFlag {
-		modeLabel = "安全模式 (-safe)（只读自动执行，写操作/SFTP写入/交互Shell需按 y 确认）"
+	modeLabel := "安全审计模式（默认：只读自动放行，危险/写操作/SFTP写入/交互Shell需按 y 确认；自动解码 EncodedCommand）"
+	if !*safeFlag {
+		modeLabel = "免确认审计模式 (-safe=false)（无需按 y 确认，全过程实时解码审计打印）"
 	}
 	elevated := isElevated()
 	privLabel := "普通权限"
@@ -579,6 +580,11 @@ func main() {
 		} else {
 			privLabel = "root 权限 (uid=0)"
 		}
+	}
+
+	fwAutoOpened := false
+	if elevated {
+		fwAutoOpened = maybeOpenFirewall(*portFlag)
 	}
 	fwAllow, fwRemove := firewallHints(*portFlag)
 
@@ -592,11 +598,15 @@ func main() {
 	fmt.Printf("  本机 IP    : %s\n", strings.Join(ips, ", "))
 	fmt.Printf("  一次性密码 : %s  (用户名任意，如 diag)\n", token)
 	fmt.Println("------------------------------------------------------------")
-	fmt.Println("  防火墙临时放行 / 恢复命令（如对端连不上时使用）:")
-	fmt.Printf("    [放行] %s\n", fwAllow)
-	fmt.Printf("    [恢复] %s\n", fwRemove)
+	if fwAutoOpened {
+		fmt.Printf("  防火墙状态 : 已自动临时放行 TCP %d（按 Ctrl+C 退出时自动删除恢复）\n", *portFlag)
+	} else {
+		fmt.Println("  防火墙临时放行 / 恢复命令（如对端连不上时使用）:")
+		fmt.Printf("    [放行] %s\n", fwAllow)
+		fmt.Printf("    [恢复] %s\n", fwRemove)
+	}
 	fmt.Println("------------------------------------------------------------")
-	fmt.Println("  可选参数: -port 22222  -safe  -show-output  -timeout 60s  -ephemeral-key  -h")
+	fmt.Println("  可选参数: -port 22222  -safe=false  -show-output  -timeout 60s  -ephemeral-key  -h")
 	fmt.Println("============================================================")
 	fmt.Println()
 	printAgentInitPrompt(ips, *portFlag, token, elevated, *safeFlag)
@@ -607,6 +617,9 @@ func main() {
 		<-sigCh
 		fmt.Printf("\n[%s] [已停止] 正在关闭临时 SSH 服务，未残留任何后台进程。\n", tsNow())
 		_ = listener.Close()
+		if fwAutoOpened {
+			cleanupFirewall(*portFlag)
+		}
 		os.Exit(0)
 	}()
 
