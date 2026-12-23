@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
 	"flag"
@@ -24,6 +25,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -42,13 +44,43 @@ var (
 // Used only when -safe is enabled: read-only commands auto-run, mutating commands prompt y/N.
 var writePattern = regexp.MustCompile(`(?i)\b(Remove-|Stop-|Kill|Restart-|Set-|New-|Add-|Clear-|Rename-|Move-|Copy-|Enable-|Disable-|Install-|Uninstall-|Register-|Unregister-|Start-Process|Invoke-WebRequest|Invoke-RestMethod|taskkill|shutdown|icacls|takeown|reg\s+(add|delete)|sc\s+(config|delete|stop|start)|net\s+(stop|start|user)|del\s|rm\s|rmdir\s|rd\s|mkdir\s|md\s)\b`)
 var redirectPattern = regexp.MustCompile(`(^|[^12\-])>([^&]|$)`)
+var encCmdPattern = regexp.MustCompile(`(?i)(?:^|\s)-(?:e|ec|enc|encodedcommand)\s+['"]?([A-Za-z0-9+/=]{8,})['"]?`)
+
+func decodePSEncodedCommand(raw string) (string, bool) {
+	m := encCmdPattern.FindStringSubmatch(raw)
+	if len(m) < 2 {
+		return "", false
+	}
+	b, err := base64.StdEncoding.DecodeString(m[1])
+	if err != nil || len(b) < 2 || len(b)%2 != 0 {
+		return "", false
+	}
+	u16 := make([]uint16, len(b)/2)
+	for i := 0; i < len(u16); i++ {
+		u16[i] = binary.LittleEndian.Uint16(b[i*2 : i*2+2])
+	}
+	return strings.TrimSpace(string(utf16.Decode(u16))), true
+}
+
+func formatAuditCommand(cmd string) (display string, decoded string, wasEncoded bool) {
+	if dec, ok := decodePSEncodedCommand(cmd); ok && dec != "" {
+		return "[EncodedCommand 已自动解码] " + dec, dec, true
+	}
+	return cmd, "", false
+}
 
 func isWriteCommand(cmd string) bool {
 	trimmed := strings.TrimSpace(cmd)
 	if strings.HasPrefix(strings.ToUpper(trimmed), "WRITE:") {
 		return true
 	}
-	return writePattern.MatchString(trimmed) || redirectPattern.MatchString(trimmed)
+	if writePattern.MatchString(trimmed) || redirectPattern.MatchString(trimmed) {
+		return true
+	}
+	if dec, ok := decodePSEncodedCommand(trimmed); ok && dec != "" {
+		return writePattern.MatchString(dec) || redirectPattern.MatchString(dec)
+	}
+	return false
 }
 
 type auditWriter struct {
@@ -243,8 +275,10 @@ func handleExec(ch ssh.Channel, remote, rawCmd string) {
 		isWrite = true
 	}
 
+	displayCmd, _, _ := formatAuditCommand(execCmd)
+
 	if *safeFlag && isWrite {
-		if !askConfirm("修改", remote, execCmd) {
+		if !askConfirm("修改", remote, displayCmd) {
 			_, _ = io.WriteString(ch.Stderr(), "[REJECTED] User declined the operation on host console.\n")
 			sendExitStatus(ch, 2)
 			return
@@ -254,7 +288,7 @@ func handleExec(ch ssh.Channel, remote, rawCmd string) {
 		if isWrite {
 			tag = "EXEC/WRITE"
 		}
-		fmt.Printf("[%s] [%s] (%s) > %s\n", tsNow(), tag, remote, execCmd)
+		fmt.Printf("[%s] [%s] (%s) > %s\n", tsNow(), tag, remote, displayCmd)
 	}
 
 	start := time.Now()
@@ -476,6 +510,7 @@ func printAgentInitPrompt(ips []string, port int, token string, elevated, safe b
 	fmt.Printf("请通过临时 SSH 连接并协助排查目标机器 %s（%s/%s，Shell: %s）：\n", hostname, runtime.GOOS, runtime.GOARCH, shellDesc)
 	fmt.Printf("- 连接地址: IP 列表 [%s]（优先试 %s），端口 %d，用户名 diag，一次性密码 %s\n", strings.Join(ips, ", "), primaryIP, port, token)
 	fmt.Printf("- 非交互调用: 用 SSH_ASKPASS + SSH_ASKPASS_REQUIRE=force 调标准 ssh/scp（加 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no），大日志/抓包文件用 scp -P %d 传输。\n", port)
+	fmt.Printf("- 透明可读要求: 优先直接发送可读明文命令（避免无必要地使用 -EncodedCommand/Base64），并在每条命令开头加一句 `# 简短中文说明`（如 `# 查看进程状态`），让我能在对端屏幕一眼看懂你在做什么。\n")
 	fmt.Printf("- 权限与规范: %s 汇报结果时对账号/密码/Token/Cookie 等敏感信息脱敏；排查结束后提醒我清理临时文件、Ctrl+C 停服务并恢复防火墙。\n", privRule)
 	fmt.Println("---------------------------------------------------------")
 	fmt.Println()
