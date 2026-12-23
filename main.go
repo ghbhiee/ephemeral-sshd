@@ -440,6 +440,47 @@ func firewallHints(port int) (string, string) {
 	}
 }
 
+func printAgentInitPrompt(ips []string, port int, token string, elevated, safe bool) {
+	hostname, _ := os.Hostname()
+	primaryIP := "<TARGET_IP>"
+	// Prefer Tailscale 100.64.x.x or first LAN IP as the example IP
+	for _, entry := range ips {
+		ipOnly := strings.Split(entry, " ")[0]
+		if primaryIP == "<TARGET_IP>" {
+			primaryIP = ipOnly
+		}
+		if strings.HasPrefix(ipOnly, "100.") {
+			primaryIP = ipOnly
+			break
+		}
+	}
+
+	shellDesc := "sh"
+	if runtime.GOOS == "windows" {
+		if strings.EqualFold(*shellFlag, "cmd") {
+			shellDesc = "cmd.exe"
+		} else {
+			shellDesc = "PowerShell (UTF-8)"
+		}
+	}
+
+	privRule := "当前为普通权限：只读排查直接执行；遇到需要管理员/root 权限的命令，禁止强行执行，请发 `ADMIN: <命令>` 把命令直接打到对端屏幕上由我手动执行。"
+	if elevated {
+		privRule = "当前为管理员/root 权限：只读排查直接执行；任何涉及修改系统/配置/服务/防火墙/删除文件/杀进程的操作，必须先在对话中说明原因与命令，征得我明确同意后再执行。"
+	}
+	if safe {
+		privRule += "（对端已开启 -safe 安全模式，写操作和 SFTP 写入会在对端控制台等待按 y 确认。）"
+	}
+
+	fmt.Println("---------- 复制以下内容直接发给控制端 AI Agent ----------")
+	fmt.Printf("请通过临时 SSH 连接并协助排查目标机器 %s（%s/%s，Shell: %s）：\n", hostname, runtime.GOOS, runtime.GOARCH, shellDesc)
+	fmt.Printf("- 连接地址: IP 列表 [%s]（优先试 %s），端口 %d，用户名 diag，一次性密码 %s\n", strings.Join(ips, ", "), primaryIP, port, token)
+	fmt.Printf("- 非交互调用: 用 SSH_ASKPASS + SSH_ASKPASS_REQUIRE=force 调标准 ssh/scp（加 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PubkeyAuthentication=no），大日志/抓包文件用 scp -P %d 传输。\n", port)
+	fmt.Printf("- 权限与规范: %s 汇报结果时对账号/密码/Token/Cookie 等敏感信息脱敏；排查结束后提醒我清理临时文件、Ctrl+C 停服务并恢复防火墙。\n", privRule)
+	fmt.Println("---------------------------------------------------------")
+	fmt.Println()
+}
+
 func setupUsage() {
 	flag.Usage = func() {
 		allow, remove := firewallHints(*portFlag)
@@ -495,8 +536,9 @@ func main() {
 	if *safeFlag {
 		modeLabel = "安全模式 (-safe)（只读自动执行，写操作/SFTP写入/交互Shell需按 y 确认）"
 	}
+	elevated := isElevated()
 	privLabel := "普通权限"
-	if isElevated() {
+	if elevated {
 		if runtime.GOOS == "windows" {
 			privLabel = "管理员权限 (Elevated / Admin)"
 		} else {
@@ -522,6 +564,7 @@ func main() {
 	fmt.Println("  可选参数: -port 22222  -safe  -show-output  -timeout 60s  -ephemeral-key  -h")
 	fmt.Println("============================================================")
 	fmt.Println()
+	printAgentInitPrompt(ips, *portFlag, token, elevated, *safeFlag)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
